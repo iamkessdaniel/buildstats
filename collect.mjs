@@ -126,7 +126,8 @@ function collectClaudeCode() {
       const tools = (o.message.content || []).filter((c) => c.type === 'tool_use').map((c) => ({ name: c.name, input: c.input }));
       let e = seen.get(id);
       if (!e) {
-        e = { ts, agent: 'Claude Code', model: o.message.model || 'unknown', session: o.sessionId || f, sub,
+        // Each sub-agent transcript is its own stream: sub-agents share their parent's sessionId.
+        e = { ts, agent: 'Claude Code', model: o.message.model || 'unknown', session: sub ? `${o.sessionId || ''}:${path.basename(f)}` : (o.sessionId || f), sub,
           tokens: (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0),
           output: u.output_tokens || 0, sector: null, tools: [] };
         seen.set(id, e); events.push(e);
@@ -221,13 +222,13 @@ const round = (o) => Object.fromEntries(Object.entries(o).sort((a, b) => b[1] - 
 
 function aggregate(keyOf, label) {
   const B = {};
-  const get = (k) => (B[k] ||= { [label]: k, tokens: 0, output: 0, calls: 0, sessions: new Set(), subagentSessions: new Set(), activeHours: 0,
+  const get = (k) => (B[k] ||= { [label]: k, tokens: 0, output: 0, calls: 0, sessions: new Set(), subagentSessions: new Set(), scriptCalls: 0, activeHours: 0,
     prompts: 0, keyboardHours: 0, clockMin: 0, parallelMin: 0, peak: 0, spans: [], commits: 0, aiCommits: 0, linesChanged: 0, activeDays: new Set(), agents: {}, models: {}, sectors: {}, work: {}, matrix: {}, promptSectors: {}, commitSectors: {}, lineSectors: {} });
   const day = (ts) => new Date(ts).toISOString().slice(0, 10);
   for (const e of events) {
     const b = get(keyOf(e.ts));
     b.tokens += e.tokens; b.output += e.output; b.calls++;
-    (e.sub ? b.subagentSessions : b.sessions).add(e.session);
+    if (e.script) b.scriptCalls++; else (e.sub ? b.subagentSessions : b.sessions).add(e.session);
     b.activeDays.add(day(e.ts));
     add(b.agents, e.agent, e.tokens); add(b.models, e.model, e.tokens);
     add(b.sectors, e.sector, e.tokens); add(b.work, e.work, e.tokens);
@@ -249,7 +250,8 @@ function aggregate(keyOf, label) {
     }
   };
   const agentRuns = {}, typed = {};
-  for (const e of events) if (!e.sub) (agentRuns[e.session] ||= []).push(...(e.startTs < e.ts ? [e.startTs, e.ts] : [e.ts]));
+  // Agent hours: every session and every sub-agent run; script API calls are not streams.
+  for (const e of events) if (!e.script) (agentRuns[(e.sub ? 'sub:' : '') + e.session] ||= []).push(...(e.startTs < e.ts ? [e.startTs, e.ts] : [e.ts]));
   for (const p of prompts) if (p.session) (typed[p.session] ||= []).push(p.ts);
   gaps(agentRuns, IDLE_MS, 'activeHours');
   gaps(typed, (config.keyboardIdleMinutes ?? 30) * 60000, 'keyboardHours');
@@ -258,7 +260,7 @@ function aggregate(keyOf, label) {
   // minute counts once on the clock but once per stream in parallel hours.
   // parallelHours / clockHours is how many streams ran at once on average.
   const streams = {}, PCUT = (config.parallelIdleMinutes ?? config.keyboardIdleMinutes ?? 30) * 60000;
-  for (const e of events) (streams[(e.sub ? 'sub:' : '') + e.session] ||= []).push(...(e.startTs < e.ts ? [e.startTs, e.ts] : [e.ts]));
+  for (const e of events) if (!e.script) (streams[(e.sub ? 'sub:' : '') + e.session] ||= []).push(...(e.startTs < e.ts ? [e.startTs, e.ts] : [e.ts]));
   for (const p of prompts) if (p.session) (streams[p.session] ||= []).push(p.ts);
   const minutes = new Map();
   for (const list of Object.values(streams)) {
@@ -296,7 +298,7 @@ function aggregate(keyOf, label) {
   }
   return Object.values(B).map((b) => ({
     [label]: b[label], tokens: b.tokens, outputTokens: b.output, modelCalls: b.calls, sessions: b.sessions.size,
-    subagentRuns: b.subagentSessions.size, prompts: b.prompts, keyboardHours: Math.round(b.keyboardHours * 10) / 10, agentHours: Math.round(b.activeHours * 10) / 10, activeDays: b.activeDays.size,
+    subagentRuns: b.subagentSessions.size, scriptCalls: b.scriptCalls, prompts: b.prompts, keyboardHours: Math.round(b.keyboardHours * 10) / 10, agentHours: Math.round(b.activeHours * 10) / 10, activeDays: b.activeDays.size,
     clockHours: Math.round(b.clockMin / 6) / 10, parallelHours: Math.round(b.parallelMin / 6) / 10,
     parallelFactor: b.clockMin ? Math.round(b.parallelMin / b.clockMin * 100) / 100 : 0, peakParallel: b.peak,
     delegationRatio: b.activeHours && b.keyboardHours ? Math.round(b.activeHours / b.keyboardHours * 100) / 100 : null,
@@ -314,8 +316,14 @@ const histFile = path.join(DIR, 'history.json');
 let hist = {}; try { hist = JSON.parse(fs.readFileSync(histFile, 'utf8')); } catch {}
 hist.weeks ||= {}; hist.months ||= {};
 const weight = (r) => r.tokens + r.commits + r.prompts * 1000;
+// Counting method. 2 (2026-12-12): each sub-agent run is its own stream and counts in agent hours; script API calls
+// count tokens only. A bucket stored under an older method is replaced when its logs still survive (fresh tokens at
+// least 90% of stored), even though the corrected counts can be lower.
+const METHOD = 2;
+const better = (r, old) => (r.method || 1) > (old.method || 1) ? r.tokens >= 0.9 * old.tokens
+  : (r.method || 1) === (old.method || 1) && weight(r) >= weight(old);
 function keep(store, rows, label) {
-  for (const r of rows) if (!store[r[label]] || weight(r) >= weight(store[r[label]])) store[r[label]] = r;
+  for (const r of rows) { r.method = METHOD; if (!store[r[label]] || better(r, store[r[label]])) store[r[label]] = r; }
   return Object.values(store).sort((a, b) => a[label].localeCompare(b[label]));
 }
 const weeks = keep(hist.weeks, aggregate(isoWeek, 'week'), 'week');
@@ -334,14 +342,16 @@ const days = boardMode
   : [];
 
 // Lifetime figures from distinct sessions and days, not sums of buckets.
-const allSessions = new Set([...events.filter((e) => !e.sub).map((e) => e.session), ...prompts.map((p) => p.session).filter(Boolean)]);
+const allSessions = new Set([...events.filter((e) => !e.sub && !e.script).map((e) => e.session), ...prompts.map((p) => p.session).filter(Boolean)]);
 const allDays = new Set([...events.map((e) => e.ts), ...prompts.map((p) => p.ts), ...commits.map((c) => c.ts)].map((t) => new Date(t).toISOString().slice(0, 10)));
 // A loop: spreading hundreds of thousands of timestamps into Math.min overflows the stack.
 let firstAi = Infinity;
 for (const list of [commits.filter((c) => c.ai), prompts, events]) for (const x of list) if (x.ts < firstAi) firstAi = x.ts;
 const life = hist.lifetime || {};
 const sinceTs = Math.min(firstAi, life.since ? Date.parse(life.since) : Infinity);
-hist.lifetime = { sessions: Math.max(life.sessions || 0, allSessions.size), activeDays: Math.max(life.activeDays || 0, allDays.size),
+// Lifetime sessions counted under an older method included script calls; recount once from the logs.
+const lifeSessions = (life.method || 1) < METHOD ? allSessions.size : Math.max(life.sessions || 0, allSessions.size);
+hist.lifetime = { method: METHOD, sessions: lifeSessions, activeDays: Math.max(life.activeDays || 0, allDays.size),
   since: new Date(Number.isFinite(sinceTs) ? sinceTs : SINCE).toISOString().slice(0, 10) };
 if (!flag('--dry-run')) {
   fs.mkdirSync(DIR, { recursive: true });

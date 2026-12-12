@@ -169,9 +169,9 @@ export function collectAdditional({ config, home, dir, since, sectorOf, touchedS
       const u = r.usageMissing ? {} : (r.usage || {});
       const work = ['Building', 'Writing', 'Shipping', 'Testing', 'Research', 'Planning'].includes(r.work) ? r.work : 'Planning';
       event(session, { ts, startTs: Number.isFinite(startTs) && startTs <= ts ? Math.max(since, startTs) : ts,
-        agent: 'Gemini API', model: modelName(r.model), session, sub: false, usageMissing: !!r.usageMissing, tokens: count(u.totalTokenCount),
+        agent: 'Gemini API', model: modelName(r.model), session, sub: false, script: true, usageMissing: !!r.usageMissing, tokens: count(u.totalTokenCount),
         output: count(u.candidatesTokenCount) + count(u.thoughtsTokenCount), sector: sectorOf(null), work, tools: [] });
-      prompt(session, { ts: Number.isFinite(startTs) ? startTs : ts, session, sector: sectorOf(null), slash: false }, 'Gemini API');
+      // A call a script makes is not a prompt you typed, a session or a stream of work: it counts tokens and calls only.
     }
   }
   return { events, prompts, sources };

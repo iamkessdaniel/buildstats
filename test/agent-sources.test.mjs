@@ -97,7 +97,7 @@ test('Gemini ledger uses total once, includes thought output, rejects malformed 
   const r = { schema: 'buildstats-gemini/1', id: 'api1', timestamp: ts, startedAt: '2026-11-05T09:59:00Z', model: 'gemini-3.1-pro-preview', work: 'Writing',
     usage: { promptTokenCount: 100, cachedContentTokenCount: 80, candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 115 } };
   const d = collectAdditional(fixture('gemini-api', { '.buildstats/gemini-usage.jsonl': [r, r, { ...r, id: 'api2', usageMissing: true }, { schema: 'wrong' }] }));
-  assert.equal(d.events.length, 2); assert.equal(d.prompts.length, 2); assert.equal(d.events[0].tokens, 115);
+  assert.equal(d.events.length, 2); assert.equal(d.prompts.length, 0); assert.ok(d.events.every((e) => e.script)); assert.equal(d.events[0].tokens, 115);
   assert.equal(d.sources['Gemini API'].measuredCalls, 1); assert.equal(d.events[1].tokens, 0);
   assert.equal(d.events[0].output, 15); assert.equal(d.events[0].work, 'Writing'); assert.ok(d.events[0].startTs < d.events[0].ts);
   assert.equal(d.sources['Gemini API'].missingUsage, 1); assert.equal(d.sources['Gemini API'].invalidRecords, 1);
@@ -160,4 +160,23 @@ test('installer is idempotent; instrumented gemini-copy preserves stdout and rec
   assert.equal(stdout, 'Fixture copy\n');
   const text = fs.readFileSync(path.join(f.home, '.buildstats/gemini-usage.jsonl'), 'utf8');
   assert.equal(JSON.parse(text).usage.totalTokenCount, 110); assert.ok(!text.includes('PRIVATE_FIXTURE')); assert.ok(!text.includes('fake-key'));
+});
+
+test('each sub-agent is its own stream; script API calls are not sessions, prompts or streams', () => {
+  const msg = (t, id) => ({ type: 'assistant', sessionId: 'main1', requestId: id, timestamp: t, cwd: '/fixture/shop',
+    message: { model: 'claude-fixture', usage: { input_tokens: 10, output_tokens: 5 }, content: [] } });
+  const pair = (p) => [msg('2026-11-05T10:00:00Z', p + '1'), msg('2026-11-05T10:10:00Z', p + '2')];
+  const api = { schema: 'buildstats-gemini/1', id: 'api1', timestamp: '2026-11-05T10:05:00Z', startedAt: '2026-11-05T10:00:00Z',
+    model: 'gemini-3.1-pro-preview', usage: { totalTokenCount: 50, candidatesTokenCount: 5 } };
+  const f = fixture('streams', { 'claude/p/main1.jsonl': pair('m'), 'claude/p/main1/subagents/agent-a.jsonl': pair('a'),
+    'claude/p/main1/subagents/agent-b.jsonl': pair('b'), '.buildstats/gemini-usage.jsonl': [api] });
+  const config = { since: '2026-11-01', gitRoots: [], claudeDir: path.join(f.home, 'claude'), zcodeDir: path.join(f.home, 'empty'),
+    historyFile: path.join(f.home, 'empty'), codexDirs: [], geminiDir: path.join(f.home, 'empty') };
+  fs.writeFileSync(path.join(f.dir, 'config.json'), JSON.stringify(config));
+  const cli = new URL('../collect.mjs', import.meta.url).pathname;
+  const d = JSON.parse(execFileSync('node', [cli, '--dry-run'], { env: { ...process.env, BUILDSTATS_HOME: f.dir }, encoding: 'utf8' }));
+  const m = d.months[0];
+  assert.equal(m.sessions, 1); assert.equal(m.subagentRuns, 2); assert.equal(m.scriptCalls, 1); assert.equal(m.prompts, 0);
+  assert.equal(m.peakParallel, 3); assert.equal(m.parallelFactor, 3); assert.equal(m.agentHours, 0.5);
+  assert.equal(m.tokens, 3 * 2 * 15 + 50);
 });
